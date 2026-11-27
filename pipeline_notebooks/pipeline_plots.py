@@ -59,6 +59,25 @@ def fit_summary(output):
     return pd.DataFrame(records).set_index(["stage", "exposure"])
 
 
+def fit_chi2(output):
+    """One row per exposure per fit: χ² of the whitened residuals and their number, for comparing runs."""
+    records = []
+    for stage, path in _stage_dirs(output):
+        for row in json.loads((path / "pixels.json").read_text()):
+            whitened = onp.load(path / row["file"])["whitened"]
+            records.append(
+                {
+                    "stage": stage,
+                    "exposure": row["exposure"],
+                    "filter": row["filter"],
+                    "role": row["role"],
+                    "chi2": float(onp.sum(whitened**2)),
+                    "n": int(whitened.size),
+                }
+            )
+    return pd.DataFrame(records).set_index(["stage", "exposure"])
+
+
 def residual_grid(output, limit=10.0, keys=None):
     """Whitened detector residuals per exposure: point-source fit (top) vs visibility fit (bottom).
 
