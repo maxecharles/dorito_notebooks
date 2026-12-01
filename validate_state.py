@@ -35,6 +35,15 @@
 #                        of the same filter and dither position, else 04481's POS1) or "zero"
 #   VAL_TRANSFER (1)     run the transfer test
 #   VAL_PLOTS (1)        a summarise_fit figure per validator at its fitted values, in <VAL_OUT>/fits
+#
+# Notebook mode (2026-11-30): VAL_NOTEBOOK=<retrain.ipynb> builds the model with the notebook instead of retrain.py,
+# from VAL_STATE=<state .npy> (no RETRAIN_* variables). The notebook's own code cells run with its settings
+# replaced: that state, the calslope folder VAL_CALSLOPE_FOLDER (default calslope_amigo-0.2, also used for the
+# manifest's files), no flats or darks; dither_flag is True when the state has the dither-position constants. The
+# manifest's validators take the place of the notebook's before its keys are built, and the cells stop once the
+# state is loaded. Keys are then the notebook's: with dither_flag, focus per program (01093: observation) and filter
+# plus the fixed position constants, rotation per program (01093: observation) plus the constants and each
+# exposure's -(PWCPOS - mean over its key), positions by amigo.misc.primary_offset.
 import json
 import os
 import sys
@@ -71,6 +80,16 @@ else:
     SHARD, NSHARD = int(os.environ.get("SLURM_ARRAY_TASK_ID", 0)), int(
         os.environ.get("SLURM_ARRAY_TASK_COUNT", 1)
     )
+NOTEBOOK = os.environ.get("VAL_NOTEBOOK")
+if NOTEBOOK:
+    import numpy as _onp
+
+    STATE = os.environ["VAL_STATE"]
+    DITHER = "dither_rotation" in _onp.load(STATE, allow_pickle=True).item()
+    # the dither-position constants a retrain starts from (convert_state_dither.py)
+    DITHER_START_PATH = "/fred/oz440/max/data/amigo_training/v0.2/retrain_state_dither.npy"
+    DITHER_START = _onp.load(DITHER_START_PATH, allow_pickle=True).item() if DITHER else None
+    CALSLOPE_FOLDER = os.environ.get("VAL_CALSLOPE_FOLDER", "calslope_amigo-0.2")
 t_start = time.time()
 log = lambda msg: print(f"[{(time.time() - t_start) / 60:6.1f} min] {msg}", flush=True)
 
@@ -89,6 +108,10 @@ val_ptt_key = os.environ.get("RETRAIN_VAL_PTT_KEY", "exposure")
 
 
 def shared_keys(r):
+    if NOTEBOOK:  # the notebook's keys (shared_key in retrain.ipynb)
+        rot = f"{r['program']}_{r['observation']}" if r["program"] == "01093" else r["program"]
+        focus = f"{rot}_{r['filter']}" if DITHER else f"{r['program']}_{r['filter']}_{r['pos']}"
+        return [f"spectra:{r['star']}_{r['filter']}", f"defocus:{focus}", f"rotations:{rot}"]
     keys = [f"spectra:{r['star']}_{r['filter']}"]
     if defocus_key == "position":
         keys.append(f"defocus:{r['program']}_{r['filter']}_{r['pos']}")
@@ -132,6 +155,12 @@ def components(items, keys_of):
 
 
 manifest = json.load(open(MANIFEST))["exposures"]
+if NOTEBOOK:  # the same files from the notebook's calslope folder
+    for r in manifest:
+        folder, name = os.path.split(r["path"])
+        r["path"] = os.path.join(os.path.dirname(folder), CALSLOPE_FOLDER, name)
+        if not os.path.exists(r["path"]):
+            raise FileNotFoundError(r["path"])
 if PROGRAMS:
     manifest = [r for r in manifest if r["program"] in PROGRAMS]
 if FILTERS:
@@ -154,27 +183,13 @@ log(
 if not mine:
     sys.exit()
 
-# ---- build the model with retrain.py, the manifest's files in place of its validators -------------------
-_retrain_path = os.path.join(_dir, "retrain.py")
-_src = open(_retrain_path).read()
-_m1, _m2 = (
-    "# %% [markdown]\n# ## Calibration files",
-    "# %% [markdown]\n# ## Checking initial fits",
-)
-part1, rest = _src.split(_m1)
-part2 = (_m1 + rest).split(_m2)[0]
-g = {"__name__": "__validate__"}  # no __file__: retrain.py saves nothing
-exec(compile(part1, _retrain_path, "exec"), g)
-# retrain.py turns on the persistent compile cache, which keeps a file for every compiled function;
-# each validator compiles its own once per job, and /fred has a file-count quota
-g["jax"].config.update("jax_enable_compilation_cache", False)
-
+# ---- build the model, the manifest's files in place of its validators ---------------------------------
 import numpy as onp
 from astropy.io import fits
 
 
 def _add_badpix(file):
-    """retrain.py's mask, plus the pixels this file cannot evaluate. add_badpix replaces the file's own
+    """The build's mask, plus the pixels this file cannot evaluate. add_badpix replaces the file's own
     BADPIX with the static mask; training data has no non-finite pixels, but the deepest validators
     (01509 HR-7258) have a few saturated ones whose covariance is NaN. nanmean drops them from the
     loss but not from its gradient, which comes back NaN (2026-11-02)."""
@@ -197,44 +212,103 @@ def _add_badpix(file):
     return file
 
 
-g["val_files"] = [_add_badpix(fits.open(r["path"])) for r in mine]
-# a new program's focus starts from the mean of the state's focus in its filter (retrain.py falls back
-# to a per-filter key, which states keyed by position do not have)
-_defocus = g["best_state"]["defocus"]
-for filt in ("F380M", "F430M", "F480M"):
-    if filt not in _defocus:
-        vals = [float(v) for k, v in _defocus.items() if filt in k]
-        _defocus[filt] = g["np"].asarray(sum(vals) / len(vals))
-exec(compile(part2, _retrain_path, "exec"), g)
-# VAL_FOURIER_PROGRAM=<calibrator program> (2026-11-20): every validator takes that program's Fourier set instead
-# of the closest-dated one (does the high-order wavefront change between epochs?). Unset: closest-dated, as before.
 FOURIER_PROGRAM = os.environ.get("VAL_FOURIER_PROGRAM")
-if FOURIER_PROGRAM:
-    if FOURIER_PROGRAM not in g["fourier_programs"]:
-        raise ValueError(
-            f"VAL_FOURIER_PROGRAM={FOURIER_PROGRAM} is not one of {g['fourier_programs']}"
-        )
-    g["nearest_fourier_program"] = {
-        p: FOURIER_PROGRAM for p in g["nearest_fourier_program"]
+FOURIER_FROM = [p for p in os.environ.get("VAL_FOURIER_FROM", "").replace(":", ",").split(",") if p]
+
+
+def choose_fourier_sets(g):
+    """VAL_FOURIER_PROGRAM=<calibrator program> (2026-11-20): every validator takes that program's Fourier set
+    instead of the closest-dated one. VAL_FOURIER_FROM=<program>,<program>... (2026-11-20): the closest-dated rule
+    chooses only among these calibrator programs, e.g. 04481,08330 for a state trained with an extra calibrator
+    program, so its validators take the same Fourier sets as before. Unset: closest-dated, as the build has it."""
+    program, among = FOURIER_PROGRAM, FOURIER_FROM
+    if program:
+        if program not in g["fourier_programs"]:
+            raise ValueError(f"VAL_FOURIER_PROGRAM={program} is not one of {g['fourier_programs']}")
+        g["nearest_fourier_program"] = {p: program for p in g["nearest_fourier_program"]}
+        log(f"Fourier set {program} for every validator (VAL_FOURIER_PROGRAM)")
+    if among:
+        if program or not set(among) <= set(g["fourier_programs"]):
+            raise ValueError(
+                f"VAL_FOURIER_FROM={among}: not with VAL_FOURIER_PROGRAM, and only of {g['fourier_programs']}"
+            )
+        dates = g["program_dates"]
+        g["nearest_fourier_program"] = {p: min(among, key=lambda c: abs(dates[c] - d)) for p, d in dates.items()}
+        log(f"Fourier sets chosen among {among} only (VAL_FOURIER_FROM)")
+
+
+if NOTEBOOK:
+    # the notebook's code cells, with its settings replaced (it reads no environment variables)
+    _cells = ["".join(c["source"]) for c in json.load(open(NOTEBOOK))["cells"] if c["cell_type"] == "code"]
+    _settings = {
+        "dither_flag = ": f"dither_flag = {DITHER}",
+        "best_state_path = ": f'best_state_path = "{STATE}"',
+        "calslope_folder = ": f'calslope_folder = "{CALSLOPE_FOLDER}"',
+        "val_flag = ": "val_flag = True",
+        "binary_flag = ": "binary_flag = True",  # the binary decides which Fourier sets serve other programs
+        "flat_flag = ": "flat_flag = False",
+        "dark_flag = ": "dark_flag = False",
+        "init_plots = ": "init_plots = False",
     }
-    log(f"Fourier set {FOURIER_PROGRAM} for every validator (VAL_FOURIER_PROGRAM)")
-# VAL_FOURIER_FROM=<program>,<program>... (2026-11-20): the closest-dated rule chooses only among these calibrator
-# programs, e.g. 04481,08330 for a state trained with an extra calibrator program (RETRAIN_EXTRA_CAL), so its
-# validators take the same Fourier sets as before and only the shared parameters differ
-FOURIER_FROM = [
-    p for p in os.environ.get("VAL_FOURIER_FROM", "").replace(":", ",").split(",") if p
-]
-if FOURIER_FROM:
-    if FOURIER_PROGRAM or not set(FOURIER_FROM) <= set(g["fourier_programs"]):
-        raise ValueError(
-            f"VAL_FOURIER_FROM={FOURIER_FROM}: not with VAL_FOURIER_PROGRAM, and only of {g['fourier_programs']}"
-        )
-    _dates = g["program_dates"]
-    g["nearest_fourier_program"] = {
-        p: min(FOURIER_FROM, key=lambda c: abs(_dates[c] - d))
-        for p, d in _dates.items()
-    }
-    log(f"Fourier sets chosen among {FOURIER_FROM} only (VAL_FOURIER_FROM)")
+    for prefix, line in _settings.items():
+        found = [(i, l) for i, c in enumerate(_cells) for l in c.splitlines() if l.startswith(prefix)]
+        assert len(found) == 1, (prefix, found)
+        i, old_line = found[0]
+        _cells[i] = _cells[i].replace(old_line, line)
+    g = {"__name__": "__validate__"}  # no __file__: the notebook saves nothing
+    for cell in _cells:
+        if "def shared_key(" in cell:  # the manifest's validators, before the keys and Fourier sets are worked out
+            g["val_files"] = [_add_badpix(fits.open(r["path"])) for r in mine]
+        if "state_params = [" in cell:
+            # a new program's focus starts from the state's mean in its filter
+            for exp in g["val_exposures"]:
+                key = exp.get_key("defocus")
+                if key not in g["best_state"]["defocus"]:
+                    vals = [float(v) for k, v in g["best_state"]["defocus"].items() if exp.filter in k]
+                    g["best_state"]["defocus"][key] = g["np"].asarray(sum(vals) / len(vals))
+            # a position no training exposure sits at (01093 obs 004/006's x-2p0y+1p0) has no constant in a trained
+            # state: training never changed it, so it keeps the starting state's
+            for param in ("dither_rotation", "dither_defocus") if DITHER else ():  # else zero and not fitted
+                for key in g["model"].params.get(param, {}):
+                    if key not in g["best_state"][param]:
+                        if key not in DITHER_START[param]:
+                            raise KeyError(f"neither the state nor {DITHER_START_PATH} has {param} for {key}")
+                        g["best_state"][param][key] = DITHER_START[param][key]
+                        log(f"{param} {key}: {float(DITHER_START[param][key]):+.4f} from {DITHER_START_PATH}")
+        exec(compile(cell, NOTEBOOK, "exec"), g)
+        if "def shared_key(" in cell:
+            choose_fourier_sets(g)
+        if "state_params = [" in cell:  # the state is loaded: stop before the training set-up
+            break
+    # the notebook turns on the persistent compile cache, which keeps a file for every compiled function; each
+    # validator compiles its own once per job, and /fred has a file-count quota
+    g["jax"].config.update("jax_enable_compilation_cache", False)
+    g.update(PTT="ptt_coeffs", own_defocus=True, fit_rotation=True, use_cov=False)
+    log(f"model built by {NOTEBOOK}: dither_flag {DITHER}, calslopes from {CALSLOPE_FOLDER}")
+else:
+    _retrain_path = os.path.join(_dir, "retrain.py")
+    _src = open(_retrain_path).read()
+    _m1, _m2 = (
+        "# %% [markdown]\n# ## Calibration files",
+        "# %% [markdown]\n# ## Checking initial fits",
+    )
+    part1, rest = _src.split(_m1)
+    part2 = (_m1 + rest).split(_m2)[0]
+    g = {"__name__": "__validate__"}  # no __file__: retrain.py saves nothing
+    exec(compile(part1, _retrain_path, "exec"), g)
+    # retrain.py turns on the persistent compile cache, which keeps a file for every compiled function;
+    # each validator compiles its own once per job, and /fred has a file-count quota
+    g["jax"].config.update("jax_enable_compilation_cache", False)
+    g["val_files"] = [_add_badpix(fits.open(r["path"])) for r in mine]
+    # a new program's focus starts from the mean of the state's focus in its filter (retrain.py falls back
+    # to a per-filter key, which states keyed by position do not have)
+    _defocus = g["best_state"]["defocus"]
+    for filt in ("F380M", "F430M", "F480M"):
+        if filt not in _defocus:
+            vals = [float(v) for k, v in _defocus.items() if filt in k]
+            _defocus[filt] = g["np"].asarray(sum(vals) / len(vals))
+    exec(compile(part2, _retrain_path, "exec"), g)
+    choose_fourier_sets(g)
 
 import jax
 import jax.numpy as np
@@ -293,6 +367,12 @@ if val_ptt_key != "exposure":  # the PTT is then shared by the visit's exposures
     own_params.remove(PTT)
     shared_params.append(PTT)
 
+def position(exp):
+    """Where the exposure sits: amigo's primary_offset with the notebook's dither keys, else get_pos's POS."""
+    return exp.primary_offset if NOTEBOOK and DITHER else exp.POS
+
+
+REFERENCE_POSITION = "x+0p0y+0p0" if NOTEBOOK and DITHER else "POS1"
 # new validators' wavefronts start from a trained one of the same filter (and dither position)
 trained_ab = set(best_state.get(PTT, {}))
 abs_ = dict(model.get(PTT))
@@ -305,9 +385,9 @@ for exp in exposures:
     if key in trained_ab or AB_INIT == "zero":
         continue
     for source in (
-        f"04481_{exp.filter}_{exp.POS}",
-        f"08330_{exp.filter}_{exp.POS}",
-        f"04481_{exp.filter}_POS1",
+        f"04481_{exp.filter}_{position(exp)}",
+        f"08330_{exp.filter}_{position(exp)}",
+        f"04481_{exp.filter}_{REFERENCE_POSITION}",
     ):
         if source in abs_:
             starts[key].append(
@@ -564,7 +644,9 @@ for comp in components(
                 observation=r["observation"],
                 star=r["star"],
                 filter=exp.filter,
-                pos=exp.POS,
+                pos=position(exp),
+                offset=getattr(exp, "primary_offset", None),
+                rotation_offset=float(getattr(exp, "rotation_offset", 0.0)),
                 ngroups=int(exp.ngroups),
                 nints=int(exp.nints),
                 date=r["date"],
@@ -635,7 +717,7 @@ stem = os.path.join(OUT, f"shard_{SHARD:02d}_of_{NSHARD:02d}")
 with open(stem + ".json", "w") as f:
     json.dump(
         dict(
-            state=os.environ.get("RETRAIN_BEST_STATE"),
+            state=STATE if NOTEBOOK else os.environ.get("RETRAIN_BEST_STATE"),
             manifest=MANIFEST,
             steps=STEPS,
             ab_init=AB_INIT,
