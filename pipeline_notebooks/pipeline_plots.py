@@ -227,3 +227,56 @@ def uv_model_comparison(output, name, disco, source, label="model"):
     _label_axes(axes)
     fig.suptitle(f"{name}: calibrated visibilities vs {label} (instrument frame)")
     return fig
+
+
+def correlation_whitened(results, discos, columns=4):
+    """Virgil's fit_correlation plot with every DISCO value over its own σ: one panel per product.
+
+    ``results`` are Virgil BinaryPipeline results (star + one companion) and ``discos`` the
+    DISCOs they fit, both keyed by product. Virgil draws data and model in projected units,
+    where σ spans ~40x across one DISCO's modes, so the noisiest modes set the scatter; over σ,
+    each point counts as it does in χ². At the best fit the residual is orthogonal to the model,
+    so the correlation r is close to the square root of the share of the star-only χ² that the
+    companion removes, and the cloud of model against data has slope r²: a flat cloud means most
+    of the DISCO signal is something the one-companion model can't fit.
+    """
+    from amigo.discos import to_virgil
+    from virgil.likelihood import whitened_residuals
+
+    names = list(results)
+    ncols = min(columns, len(names))
+    nrows = -(-len(names) // ncols)
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(3.4 * ncols, 3.6 * nrows), squeeze=False, layout="constrained"
+    )
+    for ax in axes.flat[len(names) :]:
+        ax.set_visible(False)
+    for ax, name in zip(axes.flat, names):
+        data = to_virgil(discos[name])
+        values = onp.asarray(data.vis).reshape(-1)
+        sigma = onp.asarray(data.d_vis).reshape(-1)
+        residual = onp.asarray(whitened_residuals(results[name].model("best"), data))
+        data_w = values / sigma
+        model_w = data_w + residual  # whitened_residuals is (model - data) / σ
+        r = onp.corrcoef(data_w, model_w)[0, 1]
+        r_projected = onp.corrcoef(values, model_w * sigma)[0, 1]
+        chi2 = results[name].summary["chi2"]
+        removed = 1 - chi2["companion_reduced"] / chi2["null_reduced"]
+        limit = 1.05 * max(onp.abs(data_w).max(), onp.abs(model_w).max())
+        ax.plot(data_w, model_w, ".", ms=2.5, alpha=0.5)
+        ax.plot([-limit, limit], [-limit, limit], "k--", lw=0.8)
+        ax.set(xlim=(-limit, limit), ylim=(-limit, limit), title=name)
+        ax.set(xlabel="data / σ", ylabel="model / σ")
+        ax.set_box_aspect(1)
+        ax.text(
+            0.03,
+            0.97,
+            f"r = {r:.2f} (projected units: {r_projected:.2f})\n"
+            f"companion removes {100 * removed:.0f}% of χ² (√ = {onp.sqrt(removed):.2f})\n"
+            f"χ²/N: star {chi2['null_reduced']:.1f} → with companion {chi2['companion_reduced']:.1f}",
+            transform=ax.transAxes,
+            va="top",
+            fontsize="small",
+        )
+    fig.suptitle("Best fit against data, each value over its own σ")
+    return fig
