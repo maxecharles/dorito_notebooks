@@ -280,3 +280,24 @@ def correlation_whitened(results, discos, columns=4):
         )
     fig.suptitle("Best fit against data, each value over its own σ")
     return fig
+
+
+def search_map(output, name, best=None, ax=None, title="Δχ² (point companion)"):
+    """Virgil's search map (``plots/search_delta_chi2.png``) redrawn from its ``grids.h5``.
+
+    Virgil's own figure puts the best fit's legend in black on the dark map, so only its cyan
+    marker shows. Here the legend's text is white. ``best`` is (ΔRA, ΔDEC) in mas, for
+    example the binary fit's companion position; None draws no marker.
+    """
+    import h5py
+    from virgil.plotting import plot_grid_map
+
+    with h5py.File(Path(output) / "binary" / name / "grids.h5", "r") as f:
+        grid = {k: onp.asarray(f["axes"][k]) for k in ("dra", "ddec", "flux")}
+        delta_chi2 = onp.asarray(f["search/delta_chi2"])
+    fig, ax = plot_grid_map(delta_chi2, grid, kind="loglike", label="Δχ²", title=title, ax=ax)
+    ax.set_ylabel("ΔDEC (mas)")
+    if best is not None:
+        ax.scatter(*best, marker="o", s=40, facecolors="none", edgecolors="cyan", label="Virgil's best fit")
+        ax.legend(loc="upper right", labelcolor="w", frameon=False)
+    return fig, ax
