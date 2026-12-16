@@ -31,7 +31,8 @@ def _residuals(path):
     rows = json.loads((path / "pixels.json").read_text())
     for row in rows:
         item = onp.load(path / row["file"])
-        whitened = item["whitened"].reshape(item["data"].shape)
+        # the pixels' part only: with column_noise="gaussian" the offsets' prior terms follow it
+        whitened = item["whitened"][: item["data"].size].reshape(item["data"].shape)
         image = onp.full(tuple(item["shape"]), onp.nan)
         # Summing over slopes and dividing by sqrt(n) keeps unit variance per pixel.
         image[item["rows"], item["columns"]] = whitened.sum(-1) / onp.sqrt(whitened.shape[-1])
